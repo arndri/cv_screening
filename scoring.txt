@@ -1,0 +1,938 @@
+Detailed Scoring Process
+========================
+
+1. Scoring Goal
+---------------
+The goal of the scoring system is to rank candidates against a specific job in a
+way that is explainable, repeatable, and not fully dependent on LLM judgment.
+
+The LLM helps extract structured data and generate explanations, but the final
+candidate score is calculated by deterministic scoring logic in the backend.
+
+This means:
+- The same extracted profile and same job requirements should produce the same
+  score.
+- The score can be explained from visible components.
+- The recruiter can tune scoring weights from the UI.
+- The LLM does not secretly change the final ranking.
+
+
+2. Main Inputs
+--------------
+The scoring process uses two main structured inputs.
+
+Job requirements:
+- Role title
+- Required skills
+- Preferred skills
+- Minimum years of experience
+- Required education
+- Hard requirements
+- Responsibilities
+
+Candidate profile:
+- Full name
+- Current role
+- Summary
+- Skills
+- Education
+- Work experience
+- Estimated years of experience
+- Email and phone number, when available
+
+These inputs are created before scoring. The job description and CV text are
+first parsed and converted into structured JSON by the LLM or fallback extractor.
+
+
+3. High-Level Scoring Flow
+--------------------------
+For every candidate, the backend runs this process:
+
+1. Normalize job requirements and candidate profile.
+2. Calculate skill match score.
+3. Calculate experience relevance score.
+4. Calculate education fit score.
+5. Calculate semantic profile match score.
+6. Combine the four scores using job scoring weights.
+7. Check hard requirement status.
+8. Apply score cap if the candidate fails a hard requirement.
+9. Generate evidence-based explanation.
+10. Save score, status, explanation, strengths, weaknesses, and rejection reasons.
+
+
+4. Default Scoring Weights
+--------------------------
+The default scoring weights are:
+
+- Semantic skill match: 40 percent
+- Experience relevance: 35 percent
+- Education fit: 15 percent
+- Semantic profile match: 10 percent
+
+Formula:
+
+Final raw score =
+  skill score * 0.40
++ experience score * 0.35
++ education score * 0.15
++ semantic profile score * 0.10
+
+Example:
+
+Assume:
+- Skill score: 72
+- Experience score: 80
+- Education score: 75
+- Semantic profile score: 68
+
+Final raw score =
+  72 * 0.40
++ 80 * 0.35
++ 75 * 0.15
++ 68 * 0.10
+
+= 28.8 + 28.0 + 11.25 + 6.8
+= 74.85
+
+So the raw score is 74.85 before hard requirement status is applied.
+
+The UI has sliders for these weights. The default slider values are loaded from
+the selected job's current saved weights.
+
+
+5. Skill Match Score
+--------------------
+The skill score measures how well the candidate's skills match the job's required
+and preferred skills.
+
+The system does not only look at the explicit skills list. It also looks at the
+candidate summary and work experience text, because many CVs mention tools or
+capabilities inside job descriptions instead of a clean skills section.
+
+Step 1: Normalize skills
+The system maps skill variants into canonical terms.
+
+Example:
+- "Auto CAD" and "Autodesk AutoCAD" become "autocad".
+- "Revit Architecture" becomes "revit".
+- "Sketch Up" becomes "sketchup".
+
+Step 2: Split required skills internally
+Skills are internally split into:
+- Technical skills
+- Non-technical skills
+
+The split is now hybrid, not only keyword matching.
+
+The system classifies each skill in this order:
+
+1. Known soft skills
+   If the skill is already known as a soft skill, such as communication,
+   teamwork, problem solving, attention to detail, or time management, it is
+   classified as non-technical.
+
+2. Known technical skills
+   If the skill is already known in the technical skill graph or core technical
+   requirement list, such as AutoCAD, Revit, SketchUp, architectural drafting,
+   or 3D modeling, it is classified as technical.
+
+3. Technical domain override
+   If the skill contains a strong domain marker such as BIM, CAD, Revit,
+   drafting, modeling, rendering, construction, building code, quality control,
+   ISO, SPC, or FMEA, it is classified as technical. This prevents terms like
+   "BIM coordination" from being incorrectly treated as soft skills only because
+   they contain a word like coordination.
+
+4. Semantic classification
+   If the skill is not clearly known, the system compares it semantically against
+   two anchor descriptions:
+   - A technical anchor, covering tools, domain expertise, software, drafting,
+     BIM, engineering, construction, quality control, and standards.
+   - A non-technical anchor, covering communication, collaboration, leadership,
+     stakeholder coordination, client communication, adaptability, and behavior.
+
+   The skill is assigned to the side with the stronger semantic similarity.
+
+5. Keyword fallback
+   If semantic confidence is too low, the system falls back to obvious soft-skill
+   words such as communication, teamwork, stakeholder, client, leadership,
+   adaptability, and resilience. If none match, the skill defaults to technical.
+
+The dashboard does not show this split, because the user asked to keep the UI
+focused on required and preferred skills. But internally the split is used for
+better scoring.
+
+Step 3: Expand candidate skills with skill graph lite
+The system expands candidate skills into related capabilities.
+
+Example:
+- AutoCAD can support drafting and technical drawing.
+- Revit can support BIM and architectural modeling.
+- Lumion, Enscape, and V-Ray can support rendering or visualization.
+
+Important: the candidate skill side is expanded, not the requirement side. This
+keeps requirements from becoming artificially harder while still rewarding related
+candidate evidence.
+
+Step 4: Score technical and non-technical skills
+Technical skills are weighted more strongly than non-technical skills:
+
+- Technical skill portion: 82 percent
+- Non-technical skill portion: 18 percent
+
+If only one category exists, that category becomes 100 percent of the skill score.
+
+Step 5: Track missing skills and evidence paths
+The system stores diagnostics such as:
+- Required skill coverage
+- Technical skill score
+- Non-technical skill score
+- Missing required technical skills
+- Missing required non-technical skills
+- Evidence paths
+
+Evidence path example:
+- autocad
+- revit -> BIM
+
+This helps explain why a candidate matched a requirement.
+
+Skill score number example:
+
+Assume the job has these technical skills:
+- Required: AutoCAD, Revit, SketchUp
+- Preferred: Lumion, Enscape
+
+Assume the candidate has:
+- AutoCAD
+- SketchUp
+- Lumion
+
+Required technical coverage:
+- AutoCAD matched
+- Revit missing
+- SketchUp matched
+
+Required coverage = 2 / 3 = 0.667
+
+Preferred technical coverage:
+- Lumion matched
+- Enscape missing
+
+Preferred coverage = 1 / 2 = 0.5
+
+Assume semantic similarity returns:
+- Required similarity: 0.70
+- Preferred similarity: 0.60
+
+Technical category score =
+  required coverage * 78
++ preferred coverage * 10
++ required similarity * 9
++ preferred similarity * 3
+
+= 0.667 * 78
++ 0.5 * 10
++ 0.70 * 9
++ 0.60 * 3
+
+= 52.03 + 5.00 + 6.30 + 1.80
+= 65.13
+
+So the technical skill score is 65.13.
+
+Now assume the job has these non-technical skills:
+- Required: communication, teamwork
+- Preferred: leadership
+
+Assume the candidate has:
+- communication
+
+Required non-technical coverage = 1 / 2 = 0.5
+Preferred non-technical coverage = 0 / 1 = 0
+
+Assume semantic similarity returns:
+- Required similarity: 0.45
+- Preferred similarity: 0.10
+
+Non-technical category score =
+  0.5 * 78
++ 0 * 10
++ 0.45 * 9
++ 0.10 * 3
+
+= 39.00 + 0.00 + 4.05 + 0.30
+= 43.35
+
+So the non-technical skill score is 43.35.
+
+Final skill score =
+  technical score * 0.82
++ non-technical score * 0.18
+
+= 65.13 * 0.82
++ 43.35 * 0.18
+
+= 53.41 + 7.80
+= 61.21
+
+So the final skill score is 61.21.
+
+
+6. Experience Relevance Score
+-----------------------------
+The experience score is designed to reward relevant experience more than raw
+years alone.
+
+This was added because a candidate with many years in a less relevant role should
+not automatically beat a candidate with fewer years in a highly relevant role.
+
+The experience score has three parts:
+
+1. Years score
+   Measures whether the candidate meets or exceeds the minimum required years.
+
+2. Role score
+   Compares the candidate's current role, summary, and work history against the
+   target role title.
+
+3. Domain score
+   Compares candidate work experience and skills against the role title,
+   responsibilities, required skills, and preferred skills.
+
+The experience formula is:
+
+relevance = max(role score, domain score) / 100
+
+relevant years score =
+  years score * (0.45 + 0.55 * relevance)
+
+experience score =
+  relevant years score * 0.72
++ role score * 0.14
++ domain score * 0.14
+
+This means raw years are important, but those years are discounted when the
+experience is not relevant to the target job.
+
+Experience score number example:
+
+Assume:
+- Years score: 81
+- Role score: 96
+- Domain score: 76
+
+First calculate relevance:
+
+relevance =
+  max(role score, domain score) / 100
+
+= max(96, 76) / 100
+= 96 / 100
+= 0.96
+
+Then calculate relevant years score:
+
+relevant years score =
+  years score * (0.45 + 0.55 * relevance)
+
+= 81 * (0.45 + 0.55 * 0.96)
+= 81 * (0.45 + 0.528)
+= 81 * 0.978
+= 79.22
+
+Then calculate final experience score:
+
+experience score =
+  79.22 * 0.72
++ 96 * 0.14
++ 76 * 0.14
+
+= 57.04 + 13.44 + 10.64
+= 81.12
+
+So the final experience score is 81.12.
+
+
+7. Years Score
+--------------
+If the job has a minimum experience requirement, the system compares candidate
+years against that minimum.
+
+If candidate years are below the minimum:
+- The candidate receives a lower years score.
+- A hard requirement reason is created:
+  "Experience below hard requirement: X years vs Y required."
+
+If candidate years meet or exceed the minimum:
+- Meeting the minimum starts around a solid score.
+- Having 2x the minimum gives a stronger score.
+- Having 3x or more can reach 100.
+
+The rough behavior is:
+- Below minimum: proportional score, capped lower.
+- Meets minimum: good score.
+- 2x minimum: very strong score.
+- 3x minimum or more: maximum years score.
+
+Years score number example:
+
+Assume:
+- Minimum required experience: 2 years
+- Candidate adjusted experience: 3 years
+
+Ratio =
+  candidate years / minimum years
+
+= 3 / 2
+= 1.5
+
+For a ratio between 1x and 2x, the formula is:
+
+Years score =
+  72 + ((ratio - 1) * 18)
+
+= 72 + ((1.5 - 1) * 18)
+= 72 + (0.5 * 18)
+= 72 + 9
+= 81
+
+So the years score is 81.
+
+Below-minimum example:
+
+Assume:
+- Minimum required experience: 2 years
+- Candidate adjusted experience: 1 year
+
+Ratio = 1 / 2 = 0.5
+
+When the ratio is below 1:
+
+Years score =
+  ratio * 68
+
+= 0.5 * 68
+= 34
+
+So the years score is 34, and the system also creates a hard requirement reason
+because the candidate is below the minimum experience.
+
+
+8. Employment Type Weighting
+----------------------------
+The system adjusts experience by employment type because not all experience
+should count the same.
+
+When dates are available in work experience, the system calculates weighted
+non-overlapping months. If two jobs overlap, the same month is not double-counted;
+the highest weight for that month is used.
+
+Experience type weights:
+
+- Full-time or unspecified work: 1.00
+- Contract work: 0.85
+- Part-time work: 0.60
+- Freelance work: 0.55
+- Internship or magang: 0.35
+
+Example:
+If a candidate has 12 months of internship, it counts as about 4.2 adjusted
+months.
+
+If a candidate has 12 months of full-time work, it counts as 12 adjusted months.
+
+This makes the score more realistic when comparing full-time experience against
+internship or freelance experience.
+
+Adjusted years number example:
+
+Assume the candidate has:
+- 24 months full-time architect experience
+- 12 months freelance interior design experience
+- 6 months internship experience
+
+Weighted months:
+- Full-time: 24 * 1.00 = 24.0 months
+- Freelance: 12 * 0.55 = 6.6 months
+- Internship: 6 * 0.35 = 2.1 months
+
+Total weighted months =
+  24.0 + 6.6 + 2.1
+= 32.7 months
+
+Adjusted years =
+  32.7 / 12
+= 2.725 years
+
+Rounded adjusted years = 2.73 years
+
+So the system uses 2.73 adjusted years, not 3.5 raw years.
+
+
+9. Role Score
+-------------
+The role score checks how close the candidate's role is to the target role.
+
+It uses:
+- Candidate current role
+- Candidate summary
+- Candidate work experience
+- Job role title
+
+The system normalizes role terms using aliases.
+
+Example:
+- "Architect", "Junior Architect", and "Architectural Designer" can be mapped
+  into related role terms.
+- "Drafter" and "Architectural Drafting" can be connected.
+- "Site Supervisor" and "Site Supervision" can be connected.
+
+The role score combines:
+- Exact/alias coverage
+- Semantic similarity
+
+The formula is:
+
+role score =
+  coverage * 78
++ semantic similarity * 22
+
+Role score number example:
+
+Assume the job title is:
+- Junior Architect
+
+Assume the candidate role evidence contains:
+- Architect
+- Architectural Designer
+
+After role normalization:
+- Job role becomes architect
+- Candidate role contains architect
+
+Coverage = 1 / 1 = 1.0
+
+Assume semantic similarity between candidate role text and job title is 0.82.
+
+Role score =
+  1.0 * 78
++ 0.82 * 22
+
+= 78 + 18.04
+= 96.04
+
+So the role score is 96.04.
+
+
+10. Domain Experience Score
+---------------------------
+The domain experience score checks whether the candidate's overall work history
+and skills are relevant to the job domain.
+
+Candidate text includes:
+- Current role
+- Summary
+- Work experience
+- Skills
+
+Requirement text includes:
+- Role title
+- Responsibilities
+- Required skills
+- Preferred skills
+
+The system compares both using semantic similarity and converts it to a 0-100
+score.
+
+Domain score number example:
+
+Assume candidate text contains:
+- architectural drafting
+- site supervision
+- AutoCAD
+- Revit
+- project coordination
+
+Assume job requirement text contains:
+- junior architect
+- prepare technical drawings
+- coordinate design and construction
+- AutoCAD
+- Revit
+
+The embedding model compares both texts and returns semantic similarity 0.76.
+
+Domain score =
+  semantic similarity * 100
+
+= 0.76 * 100
+= 76
+
+So the domain experience score is 76.
+
+
+11. Education Fit Score
+-----------------------
+The education score checks whether the candidate education matches the job
+education requirement.
+
+If the job has no education requirement:
+- The system gives a default score of 75.
+
+If the job has an education requirement but the candidate has no education
+evidence:
+- The system gives a low score of 10.
+
+If both sides have education evidence, the score uses:
+- Education term coverage
+- Semantic similarity
+- Field bonus
+- Degree bonus
+
+Formula:
+
+education score =
+  coverage * 55
++ semantic similarity * 20
++ field bonus
++ degree bonus
+
+Field bonus:
+- Added when candidate and requirement share fields such as architecture,
+  interior design, or engineering.
+
+Degree bonus:
+- Added when candidate and requirement share degree level evidence such as
+  bachelor or diploma.
+
+Education score number example:
+
+Assume the job requires:
+- Bachelor in Architecture
+
+Assume the candidate has:
+- Bachelor degree in Architecture
+
+After normalization:
+- Required terms: bachelor, architecture
+- Candidate terms: bachelor, architecture
+
+Coverage = 2 / 2 = 1.0
+
+Assume semantic similarity is 0.88.
+
+Field bonus:
+- architecture matches architecture, so field bonus = 20
+
+Degree bonus:
+- bachelor matches bachelor, so degree bonus = 15
+
+Education score =
+  1.0 * 55
++ 0.88 * 20
++ 20
++ 15
+
+= 55 + 17.6 + 20 + 15
+= 107.6
+
+The score is capped at 100.
+
+Final education score = 100
+
+Partial match example:
+
+Assume the job requires:
+- Bachelor in Architecture
+
+Assume the candidate has:
+- Diploma in Interior Design
+
+Assume:
+- Coverage = 0
+- Semantic similarity = 0.55
+- Field bonus = 0
+- Degree bonus = 0
+
+Education score =
+  0 * 55
++ 0.55 * 20
++ 0
++ 0
+
+= 11
+
+So the education score is 11.
+
+
+12. Semantic Profile Match Score
+--------------------------------
+This score compares the candidate's overall profile against the job requirements.
+
+Candidate profile text includes:
+- Current role
+- Summary
+- Work experience
+- Education
+- Skills
+
+Job requirement text includes:
+- Role title
+- Required skills
+- Preferred skills
+- Responsibilities
+- Required education
+
+The system calculates semantic similarity and converts it to a 0-100 score.
+
+This component is smaller than skills and experience because it is a broad
+supporting signal, not the main decision factor.
+
+Semantic profile score number example:
+
+Assume the candidate full profile includes:
+- Architect
+- AutoCAD
+- Revit
+- site supervision
+- architectural drafting
+- Bachelor in Architecture
+
+Assume the job profile includes:
+- Junior Architect
+- AutoCAD
+- Revit
+- technical drawings
+- design coordination
+- Bachelor in Architecture
+
+The embedding model returns semantic similarity 0.74.
+
+Semantic profile score =
+  semantic similarity * 100
+
+= 0.74 * 100
+= 74
+
+So the semantic profile match score is 74.
+
+
+13. Semantic Similarity Model
+-----------------------------
+The semantic matching function tries to use sentence-transformers when available.
+
+The intended embedding model is:
+- all-MiniLM-L6-v2
+
+The model is loaded locally with:
+- local_files_only=True
+
+This means runtime should not download the model from the internet. The model
+must already exist in local cache.
+
+If the sentence-transformers model is unavailable, the system falls back to a
+token cosine similarity method. This keeps the app usable even if the embedding
+model cannot load.
+
+Semantic similarity returns a value from 0.0 to 1.0, then scoring functions
+convert it to 0-100 where needed.
+
+Semantic similarity number example:
+
+Text A:
+- AutoCAD drafting and technical drawing
+
+Text B:
+- prepare architectural drawings using CAD software
+
+The embedding model may return similarity 0.78.
+
+If this is used as a domain or profile score:
+
+Score =
+  0.78 * 100
+= 78
+
+If this is used inside skill category scoring, it contributes only a smaller
+portion:
+
+Required similarity contribution =
+  0.78 * 9
+= 7.02 points
+
+This is why exact skill coverage matters more than semantic similarity in the
+skill score. Semantic similarity helps, but it does not dominate.
+
+
+14. Hard Requirement Status
+---------------------------
+After calculating the raw composite score, the system checks candidate status.
+
+Possible status values:
+- pass
+- review
+- fail
+
+The status is separate from the raw score. This is important because a candidate
+can have a decent raw score but still fail a hard requirement.
+
+Fail conditions:
+- Experience is below a hard minimum requirement.
+- Technical required skill coverage is below 20 percent.
+
+When a candidate fails, the final score is capped at 49.
+
+Hard requirement cap number example:
+
+Assume:
+- Skill score: 70
+- Experience score: 55
+- Education score: 90
+- Semantic profile score: 75
+
+Raw score =
+  70 * 0.40
++ 55 * 0.35
++ 90 * 0.15
++ 75 * 0.10
+
+= 28 + 19.25 + 13.5 + 7.5
+= 68.25
+
+But assume the job requires minimum 2 years experience and the candidate has only
+1 adjusted year.
+
+This creates a hard requirement failure:
+- Experience below hard requirement: 1 years vs 2 required.
+
+Because the candidate fails, the score is capped:
+
+Final score =
+  min(68.25, 49)
+= 49
+
+So the displayed score becomes 49, not 68.25.
+
+Review conditions:
+- A core technical skill is missing.
+- A hard requirement is unclear, unavailable, unconfirmed, or needs manual
+  confirmation.
+
+Pass condition:
+- The candidate does not trigger fail or review conditions.
+
+
+15. Why Some Scores Are Capped
+------------------------------
+The score cap exists to prevent misleading rankings.
+
+Example:
+A candidate may have good education and some relevant skills, but if they do not
+meet the minimum experience requirement, the system should not rank them above
+qualified candidates.
+
+Current fail cap:
+- Maximum score for fail status: 49
+
+This makes it visually clear that a failed hard requirement should not be treated
+as a normal pass.
+
+
+16. Rejection Reasons
+---------------------
+When a candidate fails or needs review, the system tries to show specific reasons.
+
+Possible reasons include:
+- Missing required technical skill evidence.
+- Missing required non-technical skill evidence.
+- Technical requirement coverage is too low.
+- Experience below hard requirement.
+- Requirement evidence is unclear and needs confirmation.
+
+This is better than only showing a generic message like:
+"Candidate fails one or more hard requirements."
+
+
+17. Explanation Generation
+--------------------------
+After deterministic scoring, the system builds an explanation payload for the LLM.
+
+The payload includes:
+- Candidate profile
+- Job requirements
+- Score breakdown
+- Skill evidence
+- Experience evidence
+- Missing skills
+- Rejection reasons
+
+The LLM is instructed to explain the deterministic ranking from the given scores
+and evidence only. It should not change the score.
+
+So the LLM explanation is a readable summary, not the source of truth for the
+score.
+
+
+18. What Is Saved
+-----------------
+For each candidate, the system saves:
+
+- Composite score
+- Pass/review/fail status
+- Score breakdown
+- Required skill coverage
+- Technical and non-technical internal skill scores
+- Missing requirement evidence
+- Evidence paths
+- Explanation
+- Strengths and weaknesses
+- Candidate profile data
+
+This saved data is used by:
+- Candidate cards
+- Candidate detail view
+- CSV export
+- Interview question generation
+- Interview invitation generation
+
+
+19. Example Interpretation
+--------------------------
+If Candidate A has 6 years of experience but much of it is less relevant, and
+Candidate B has 2 years of highly relevant experience, the system should not
+blindly reward Candidate A only for total years.
+
+The system checks:
+- Are the years relevant to this role?
+- Are required technical skills present?
+- Does the role history match the job?
+- Does the domain experience match the responsibilities?
+- Does education match?
+- Are hard requirements satisfied?
+
+This is why experience relevance is separated from raw experience duration.
+
+
+20. Why This Scoring Approach Is Good For The PoC
+-------------------------------------------------
+This scoring approach is useful for a proof of concept because it is:
+
+- Explainable
+  Each score comes from visible components.
+
+- Tunable
+  The user can adjust weights using sliders.
+
+- More stable than pure LLM scoring
+  The LLM does not randomly decide the final score.
+
+- Better than keyword-only matching
+  Semantic matching and skill graph expansion catch related evidence.
+
+- Practical for HR review
+  The system shows not only who ranks higher, but why.
+
+- Ready for future improvement
+  The scoring logic can be calibrated with recruiter feedback and historical
+  hiring outcomes.
